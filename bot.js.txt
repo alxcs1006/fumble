@@ -1,0 +1,205 @@
+const { Client, GatewayIntentBits, SlashCommandBuilder, Routes, REST } = require("discord.js");
+const sqlite3 = require("sqlite3").verbose();
+
+const TOKEN = "TOKENUL_TAU";
+const CLIENT_ID = "CLIENT_ID";
+const GUILD_ID = "GUILD_ID";
+
+const client = new Client({
+  intents: [
+    GatewayIntentBits.Guilds,
+    GatewayIntentBits.GuildMessages,
+    GatewayIntentBits.GuildVoiceStates,
+    GatewayIntentBits.MessageContent
+  ]
+});
+
+const db = new sqlite3.Database("./economy.db");
+
+// DB
+db.run(`
+CREATE TABLE IF NOT EXISTS users (
+  id TEXT PRIMARY KEY,
+  balance INTEGER DEFAULT 0,
+  lastDaily INTEGER DEFAULT 0
+)
+`);
+
+function addMoney(id, amount) {
+  db.run(`
+    INSERT INTO users (id, balance)
+    VALUES (?, ?)
+    ON CONFLICT(id) DO UPDATE SET balance = balance + ?
+  `, [id, amount, amount]);
+}
+
+function getUser(id, cb) {
+  db.get(`SELECT * FROM users WHERE id = ?`, [id], (err, row) => {
+    if (!row) return cb({ balance: 0, lastDaily: 0 });
+    cb(row);
+  });
+}
+
+// 💬 COOLDOWN MESAJE
+const messageCooldown = new Map();
+
+client.on("messageCreate", (msg) => {
+  if (msg.author.bot) return;
+
+  const now = Date.now();
+  const last = messageCooldown.get(msg.author.id) || 0;
+
+  if (now - last < 10000) return; // 10 sec cooldown
+
+  const amount = Math.floor(Math.random() * 10) + 5;
+  addMoney(msg.author.id, amount);
+
+  messageCooldown.set(msg.author.id, now);
+});
+
+// 🎧 VOICE
+const voiceTimers = new Map();
+
+client.on("voiceStateUpdate", (oldState, newState) => {
+  const id = newState.id;
+
+  if (newState.channelId && !oldState.channelId) {
+    voiceTimers.set(id, Date.now());
+  }
+
+  if (!newState.channelId && oldState.channelId) {
+    const start = voiceTimers.get(id);
+    if (!start) return;
+
+    const minutes = Math.floor((Date.now() - start) / 60000);
+    const reward = minutes * 5;
+
+    addMoney(id, reward);
+    voiceTimers.delete(id);
+  }
+});
+
+// 🛒 SHOP
+const shop = [
+  { name: "VIP", roleId: "ROLE_ID_1", price: 500 },
+  { name: "MVP", roleId: "ROLE_ID_2", price: 1000 }
+];
+
+// 📡 SLASH COMMANDS
+const commands = [
+  new SlashCommandBuilder().setName("bal").setDescription("Vezi banii"),
+  new SlashCommandBuilder().setName("daily").setDescription("Daily reward"),
+  new SlashCommandBuilder()
+    .setName("gamble")
+    .setDescription("Pariaza bani")
+    .addIntegerOption(opt =>
+      opt.setName("amount").setDescription("Suma").setRequired(true)
+    ),
+  new SlashCommandBuilder().setName("shop").setDescription("Vezi shop"),
+  new SlashCommandBuilder()
+    .setName("buy")
+    .setDescription("Cumpara rol")
+    .addStringOption(opt =>
+      opt.setName("item").setDescription("Nume rol").setRequired(true)
+    ),
+  new SlashCommandBuilder().setName("top").setDescription("Top jucatori")
+].map(c => c.toJSON());
+
+const rest = new REST({ version: "10" }).setToken(TOKEN);
+
+(async () => {
+  await rest.put(
+    Routes.applicationGuildCommands(CLIENT_ID, GUILD_ID),
+    { body: commands }
+  );
+})();
+
+// ⚙️ INTERACTIUNI
+client.on("interactionCreate", async (interaction) => {
+  if (!interaction.isChatInputCommand()) return;
+
+  const userId = interaction.user.id;
+
+  // 💰 BAL
+  if (interaction.commandName === "bal") {
+    getUser(userId, (user) => {
+      interaction.reply(`Ai ${user.balance} 💰`);
+    });
+  }
+
+  // 🎁 DAILY
+  if (interaction.commandName === "daily") {
+    getUser(userId, (user) => {
+      const now = Date.now();
+
+      if (now - user.lastDaily < 86400000) {
+        return interaction.reply("Ai luat deja daily azi!");
+      }
+
+      const reward = 500;
+
+      db.run(`UPDATE users SET balance = balance + ?, lastDaily = ? WHERE id = ?`,
+        [reward, now, userId]);
+
+      interaction.reply(`Ai primit ${reward} 💰`);
+    });
+  }
+
+  // 🎰 GAMBLE
+  if (interaction.commandName === "gamble") {
+    const amount = interaction.options.getInteger("amount");
+
+    getUser(userId, (user) => {
+      if (amount > user.balance) {
+        return interaction.reply("Nu ai bani!");
+      }
+
+      const win = Math.random() < 0.5;
+
+      if (win) {
+        addMoney(userId, amount);
+        interaction.reply(`Ai castigat ${amount} 🎉`);
+      } else {
+        db.run(`UPDATE users SET balance = balance - ? WHERE id = ?`, [amount, userId]);
+        interaction.reply(`Ai pierdut ${amount} 😢`);
+      }
+    });
+  }
+
+  // 🛒 SHOP
+  if (interaction.commandName === "shop") {
+    const list = shop.map(i => `${i.name} - ${i.price}💰`).join("\n");
+    interaction.reply(`Shop:\n${list}`);
+  }
+
+  // 🛍️ BUY
+  if (interaction.commandName === "buy") {
+    const itemName = interaction.options.getString("item");
+    const item = shop.find(i => i.name.toLowerCase() === itemName.toLowerCase());
+
+    if (!item) return interaction.reply("Item invalid");
+
+    getUser(userId, (user) => {
+      if (user.balance < item.price) {
+        return interaction.reply("Nu ai bani");
+      }
+
+      const role = interaction.guild.roles.cache.get(item.roleId);
+      interaction.member.roles.add(role);
+
+      db.run(`UPDATE users SET balance = balance - ? WHERE id = ?`, [item.price, userId]);
+
+      interaction.reply(`Ai cumparat ${item.name}`);
+    });
+  }
+
+  // 🏆 TOP
+  if (interaction.commandName === "top") {
+    db.all(`SELECT * FROM users ORDER BY balance DESC LIMIT 10`, (err, rows) => {
+      const top = rows.map((u, i) => `${i+1}. <@${u.id}> - ${u.balance}💰`).join("\n");
+      interaction.reply(`Top:\n${top}`);
+    });
+  }
+});
+
+client.login(TOKEN);
